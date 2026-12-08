@@ -11,8 +11,11 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/lembdev/lemb.dev
-  # Kustomization in lembdev/homelab that Argo CD syncs to the cluster
-  GITOPS_PATH: k8s/apps/lemb-dev/kustomization.yaml
+  # Dokploy (VM 161) through its narrow public entry: NPM passes only application.update,
+  # application.deploy and deployment.all. The API key belongs to a Dokploy user that sees this one
+  # application (secret DOKPLOY_API_KEY), the app id is not a secret.
+  DOKPLOY_URL: https://dokploy-hooks.lemb.dev
+  DOKPLOY_APP_ID: eK3LpMBAHBIdcJKxztY1z
 
 jobs:
   deploy:
@@ -45,25 +48,29 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Bump image tag in GitOps repo
+      # Point the Dokploy app at the new tag and deploy it, then wait for the deployment result.
+      # Swarm keeps the old containers until the new ones pass the health check (start-first, rollback).
+      - name: Deploy to Dokploy
         env:
-          DEPLOY_KEY: ${{ secrets.GITOPS_DEPLOY_KEY }}
+          DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          mkdir -p ~/.ssh
-          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/gitops && chmod 600 ~/.ssh/gitops
-          export GIT_SSH_COMMAND="ssh -i ~/.ssh/gitops -o StrictHostKeyChecking=accept-new"
-          git clone --depth 1 git@github.com:lembdev/homelab.git gitops
-          cd gitops
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          sed -i "s|^\(\s*newTag:\).*|\1 $TAG|" "$GITOPS_PATH"
-          git add "$GITOPS_PATH"
-          git diff --cached --quiet && exit 0
-          git commit -m "chore: deploy lemb-dev $TAG"
-          # Another app may have pushed in between: rebase and retry
-          for i in 1 2 3 4 5; do
-            git push && exit 0
-            git pull --rebase
+          set -euo pipefail
+          api() {
+            curl -sS --fail-with-body --max-time 30 -X "$1" "$DOKPLOY_URL/api/$2" \
+              -H "x-api-key: $DOKPLOY_API_KEY" -H "Content-Type: application/json" ${3:+--data "$3"}
+          }
+          run="GitHub Actions run $GITHUB_RUN_ID"
+          api POST application.update "{\"applicationId\":\"$DOKPLOY_APP_ID\",\"dockerImage\":\"$IMAGE:$TAG\"}" >/dev/null
+          api POST application.deploy "{\"applicationId\":\"$DOKPLOY_APP_ID\",\"title\":\"$TAG\",\"description\":\"$run\"}" >/dev/null
+          for _ in $(seq 1 60); do
+            status=$(api GET "deployment.all?applicationId=$DOKPLOY_APP_ID" |
+              grep -o "\"description\":\"$run\",\"status\":\"[a-z]*\"" | head -1 | sed 's/.*"status":"//; s/"$//' || true)
+            case "$status" in
+              done) echo "Deployed $IMAGE:$TAG"; exit 0 ;;
+              error|cancelled) echo "Deployment $status, see Dokploy UI: lemb-dev / production / lemb-dev / Deployments"; exit 1 ;;
+            esac
+            sleep 5
           done
+          echo "Deployment did not finish in 5 minutes"
           exit 1
